@@ -1,8 +1,9 @@
 name: CI/CD
 
-permissions:
-  contents: read
-  packages: write
+# Pipeline stages:
+#   lint + test + security  ->  docker build and scan  ->  publish image
+#   -> deploy to staging (automatic)  ->  deploy to production (manual approval)
+# A failed run on main opens a GitHub issue automatically.
 
 on:
   push:
@@ -11,66 +12,247 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+# Least privilege by default. Jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JWT_SECRET: ci-test-secret-with-extra-length-12345
+
 jobs:
-  test:
+  lint:
+    name: Lint and pre-commit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install tools
+        run: python -m pip install -r requirements-dev.txt ruff
+
+      - name: Ruff (static analysis)
+        run: ruff check .
+
+      - name: Pre-commit hooks
+        run: python -m pre_commit run --all-files
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      # The build fails if coverage drops below fail_under in pyproject.toml.
+      - name: Unit and integration tests with coverage gate
+        env:
+          MINDBRIDGE_ENV: dev
+        run: python -m pytest --cov=server --cov-report=term-missing --cov-report=xml tests/ -v
+
+      - name: Upload coverage report
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  security:
+    name: Security checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Cache pip dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements-dev.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+      - name: Install security tools
+        run: python -m pip install bandit pip-audit
 
-      - name: Install test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+      - name: Bandit (static security analysis, medium severity and above)
+        run: bandit -ll -r server run.py
 
-      - name: Run pre-commit checks
-        run: python -m pre_commit run --all-files
+      - name: pip-audit (known vulnerable dependencies)
+        run: pip-audit -r requirements-dev.txt
 
-      - name: Run unit and integration tests
-        env:
-          MINDBRIDGE_ENV: dev
-          JWT_SECRET: ci-test-secret-with-extra-length-12345
-        run: python -m pytest --cov=server --cov-report=term-missing tests/ -v
-
-      - name: Build Docker image locally
-        run: docker build -t mindbridge:ci .
-
-  publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: test
+  docker:
+    name: Build, scan and smoke-test image
+    needs: [lint, test, security]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: mindbridge:ci
+
+      - name: Scan image with Trivy (fail on fixable critical vulnerabilities)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: mindbridge:ci
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Run container and smoke-test it
+        run: |
+          docker run -d --name mindbridge-ci -p 8000:8000 \
+            -e MINDBRIDGE_ENV=stage -e JWT_SECRET="$JWT_SECRET" mindbridge:ci
+          scripts/smoke_test.sh http://localhost:8000
+          docker logs mindbridge-ci
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs mindbridge-ci || true
+
+  publish:
+    name: Publish image to GitHub Container Registry
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v4
-        env:
-          ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      # Every commit gets an immutable tag (the commit SHA), so any version can be rolled back to.
+      - name: Build and push image
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: |
-            ghcr.io/ramis63/mindbridge:latest
-            ghcr.io/ramis63/mindbridge:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:staging
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Staging check: start the published image with the stage configuration and test it.
+      - name: Start published image in stage configuration
+        run: |
+          docker run -d --name mindbridge-staging -p 8000:8000 \
+            -e MINDBRIDGE_ENV=stage -e JWT_SECRET="$JWT_SECRET" \
+            "$IMAGE:${{ github.sha }}"
+          scripts/smoke_test.sh http://localhost:8000
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs mindbridge-staging || true
+
+  deploy-production:
+    name: Deploy to production (manual approval)
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    # Configure required reviewers for the "production" environment in
+    # Settings > Environments. The job waits there until someone approves.
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Promotion without rebuilding: the exact image tested on staging gets the "production" tag.
+      - name: Promote staging image to production
+        run: |
+          docker buildx imagetools create \
+            --tag "$IMAGE:production" --tag "$IMAGE:latest" \
+            "$IMAGE:${{ github.sha }}"
+
+      - name: Smoke-test the promoted image in prod configuration
+        run: |
+          docker run -d --name mindbridge-prod -p 8000:8000 \
+            -e MINDBRIDGE_ENV=prod -e JWT_SECRET="$JWT_SECRET" \
+            -e CORS_ORIGIN=https://mindbridge.example "$IMAGE:production"
+          scripts/smoke_test.sh http://localhost:8000
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs mindbridge-prod || true
+
+  notify-failure:
+    name: Open issue when the pipeline fails
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test, security, docker, publish, deploy-staging, deploy-production]
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `CI/CD failed on main (${context.sha.slice(0, 7)})`,
+              body: `The pipeline failed for commit ${context.sha}.\n\nRun: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              labels: ['ci-failure']
+            });

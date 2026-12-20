@@ -35,11 +35,11 @@ def inspect_database():
         logs = cursor.execute("SELECT user_email, date, mood, energy, sleep_hours, sleep_quality, stress, tags FROM logs ORDER BY date DESC").fetchall()
         if not logs:
             print("  (No mood log entries recorded yet)")
-        for idx, l in enumerate(logs, 1):
-            print(f"  {idx}. Date:   {l['date']} | User: {l['user_email']}")
-            print(f"     Mood:   {l['mood']}/5 | Energy: {l['energy']}/5 | Stress: {l['stress']}/5")
-            print(f"     Sleep:  {l['sleep_hours']} hrs ({l['sleep_quality']})")
-            print(f"     Tags:   {l['tags']}")
+        for idx, entry in enumerate(logs, 1):
+            print(f"  {idx}. Date:   {entry['date']} | User: {entry['user_email']}")
+            print(f"     Mood:   {entry['mood']}/5 | Energy: {entry['energy']}/5 | Stress: {entry['stress']}/5")
+            print(f"     Sleep:  {entry['sleep_hours']} hrs ({entry['sleep_quality']})")
+            print(f"     Tags:   {entry['tags']}")
     except sqlite3.OperationalError as e:
         print(f"  Error reading logs table: {e}")
 

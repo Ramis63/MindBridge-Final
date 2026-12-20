@@ -1,0 +1,60 @@
+name: Rollback production
+
+# Manual workflow: point the "production" image tag back to an earlier commit.
+# Run it from the Actions tab and enter the full SHA of a commit that was published before.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the image to roll back to
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: Roll back production image
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check that the requested image exists
+        env:
+          SHA: ${{ inputs.sha }}
+        run: docker buildx imagetools inspect "$IMAGE:$SHA"
+
+      - name: Retag production to the requested image
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          docker buildx imagetools create \
+            --tag "$IMAGE:production" --tag "$IMAGE:latest" \
+            "$IMAGE:$SHA"
+
+      - name: Smoke-test the rolled-back image
+        env:
+          SHA: ${{ inputs.sha }}
+          JWT_SECRET: ci-test-secret-with-extra-length-12345
+        run: |
+          docker run -d --name mindbridge-rollback -p 8000:8000 \
+            -e MINDBRIDGE_ENV=prod -e JWT_SECRET="$JWT_SECRET" \
+            -e CORS_ORIGIN=https://mindbridge.example "$IMAGE:$SHA"
+          scripts/smoke_test.sh http://localhost:8000
