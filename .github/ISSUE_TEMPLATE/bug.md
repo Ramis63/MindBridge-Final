@@ -10,4 +10,3 @@ labels: bug
 1.
 
 ## Expected behaviour
-

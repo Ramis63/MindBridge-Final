@@ -13,4 +13,3 @@ labels: user-story
 - [ ]
 
 ## Estimate (story points)
-
