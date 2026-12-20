@@ -128,3 +128,15 @@ Students open the **website** in a browser and complete a short **daily survey**
 - **Notes & tags** — optional free text
 
 Data is self-reported (not from phone sensors or wearables).
+
+## CI/CD pipeline
+
+The GitHub Actions workflow (`.github/workflows/ci.yml`) runs these stages on every push and pull request:
+
+1. Lint (Ruff, pre-commit) and tests on Python 3.10, 3.11 and 3.12 with a coverage gate (`pyproject.toml`)
+2. Security checks (Bandit, pip-audit) and a Trivy scan of the Docker image
+3. Docker build and container smoke test (`scripts/smoke_test.sh`)
+4. On `main`: publish the image to GitHub Container Registry, deploy to staging automatically, deploy to production after manual approval
+5. A failed run on `main` opens a GitHub issue; `.github/workflows/rollback.yml` points production back to an earlier commit
+
+The Agile process is described in `docs/agile.md`.

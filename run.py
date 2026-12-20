@@ -5,9 +5,6 @@ import os
 import queue
 import socketserver
 import sqlite3
-import hashlib
-import uuid
-import time
 
 from server.auth import create_token, verify_token, extract_bearer_token, hash_password, verify_password
 from server.config import DB_PATH, PORT, CORS_ORIGIN, ENV, DEBUG, validate_config
