@@ -1,6 +1,6 @@
 # ── MindBridge Docker Image ──────────────────────────────────────────────────
 # Minimal Python image — no extra dependencies needed (stdlib only)
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 # Metadata
 LABEL maintainer="Ramis63"
